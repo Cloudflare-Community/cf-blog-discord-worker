@@ -10,6 +10,15 @@ const parser = new XMLParser({
 });
 
 const LAST_MODIFIED_KEY = config.KV_PREFIX + "feed:lastModified";
+const FEED_HASH_KEY = config.KV_PREFIX + "feed:hash";
+
+async function hashPosts(posts: BlogPost[]): Promise<string> {
+	const digest = await crypto.subtle.digest(
+		"SHA-256",
+		new TextEncoder().encode(JSON.stringify(posts)),
+	);
+	return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
+}
 
 function getText(value: unknown): string | undefined {
 	if (value !== null && typeof value === "object" && "#text" in value) {
@@ -80,6 +89,10 @@ export default {
 		// Reverse so old ones are posted first (catch up)
 		const posts = parseItems(xml).reverse();
 
+		// The feed no longer sends Last-Modified, so skip the per-post KV reads when nothing changed
+		const feedHash = await hashPosts(posts);
+		if (feedHash === (await env.KV.get(FEED_HASH_KEY))) return;
+
 		const results = await Promise.all(
 			posts.map(async (post) => {
 				const kv = await env.KV.get(config.KV_PREFIX + post.id);
@@ -89,9 +102,11 @@ export default {
 		);
 
 		// Only remember the feed version once every post went through, so failures are retried next run
-		const newLastModified = response.headers.get("Last-Modified");
-		if (newLastModified && results.every(Boolean)) {
-			await env.KV.put(LAST_MODIFIED_KEY, newLastModified);
+		if (results.every(Boolean)) {
+			await env.KV.put(FEED_HASH_KEY, feedHash);
+
+			const newLastModified = response.headers.get("Last-Modified");
+			if (newLastModified) await env.KV.put(LAST_MODIFIED_KEY, newLastModified);
 		}
 	},
 
